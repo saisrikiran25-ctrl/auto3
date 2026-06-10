@@ -1,0 +1,363 @@
+{
+  "name": "Voice Note → Action Stack",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "voice-note-action-stack",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "e4a2cd3e-7a52-4751-863a-bb9640498a44",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [
+        0,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const rawTranscript = $input.item.json.transcript_text || '';\nconst rawContext = $input.item.json.note_context || '';\nconst rawName = $input.item.json.user_name || '';\nconst rawTone = $input.item.json.preferred_tone || '';\nconst rawSource = $input.item.json.source_type || '';\n\n// Trim inputs\nconst transcript_text = rawTranscript.trim();\nconst note_context = rawContext.trim();\nconst user_name = rawName.trim();\n\n// Normalize enums\nconst allowedTones = ['neutral', 'professional', 'friendly'];\nconst preferred_tone = allowedTones.includes(rawTone.trim().toLowerCase()) \n  ? rawTone.trim().toLowerCase() \n  : 'neutral';\n\nconst allowedSources = ['transcript', 'voice_note', 'meeting_recap', 'brain_dump', 'other'];\nconst source_type = allowedSources.includes(rawSource.trim().toLowerCase()) \n  ? rawSource.trim().toLowerCase() \n  : 'other';\n\nreturn {\n  json: {\n    transcript_text,\n    note_context,\n    user_name,\n    preferred_tone,\n    source_type\n  }\n};"
+      },
+      "id": "249826fb-bdc6-43b8-a773-ce6a1005a7be",
+      "name": "Normalize Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const { transcript_text, note_context, user_name, preferred_tone, source_type } = $input.item.json;\n\nlet isValid = true;\nlet validationError = '';\n\nif (!transcript_text) {\n  isValid = false;\n  validationError = 'Transcript text is required and cannot be empty.';\n} else if (transcript_text.length < 20) {\n  isValid = false;\n  validationError = 'Transcript text is too short. It must be at least 20 characters.';\n}\n\nlet finalTranscript = transcript_text || '';\nlet warning = '';\nif (finalTranscript.length > 8000) {\n  finalTranscript = finalTranscript.substring(0, 8000);\n  warning = 'Transcript capped to 8000 characters.';\n}\n\nreturn {\n  json: {\n    isValid,\n    validationError,\n    warning,\n    transcript_text: finalTranscript,\n    note_context,\n    user_name,\n    preferred_tone,\n    source_type\n  }\n};"
+      },
+      "id": "52fb2987-a25d-4f1e-8fe5-312948bb95b3",
+      "name": "Validate Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.isValid }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "d04a60b9-5df9-42b7-8494-df7fa56a29be",
+      "name": "If Valid",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        660,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"REPLACE_WITH_MODEL\",\n  \"temperature\": 0.1,\n  \"messages\": [\n    {\n      \"role\": \"system\",\n      \"content\": \"[[PASTE_CLEANUP_SYSTEM_PROMPT_HERE]]\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"[[PASTE_CLEANUP_USER_PROMPT_TEMPLATE_HERE]]\"\n    }\n  ]\n}"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "LLM API Key (Header Auth)"
+        }
+      },
+      "id": "761664d9-952a-4a25-832f-a9cbef87c2cf",
+      "name": "AI: Cleanup Transcript",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        880,
+        140
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const item = $input.item.json;\nlet cleaned_transcript = '';\nlet cleanup_notes = '';\nlet needs_human_review = true;\nlet parse_error = '';\n\nconst original_transcript = $('Validate Input').first().json.transcript_text || '';\n\ntry {\n  if (!item || item.error || !item.choices || !item.choices[0] || !item.choices[0].message || !item.choices[0].message.content) {\n    throw new Error('Invalid or empty LLM response');\n  }\n\n  let content = item.choices[0].message.content;\n  \n  if (content.includes('```json')) {\n    content = content.split('```json')[1].split('```')[0].trim();\n  } else if (content.includes('```')) {\n    content = content.split('```')[1].split('```')[0].trim();\n  } else {\n    content = content.trim();\n  }\n\n  const parsed = JSON.parse(content);\n  \n  cleaned_transcript = typeof parsed.cleaned_transcript === 'string' ? parsed.cleaned_transcript.trim() : '';\n  cleanup_notes = typeof parsed.cleanup_notes === 'string' ? parsed.cleanup_notes.trim() : '';\n  needs_human_review = typeof parsed.needs_human_review === 'boolean' ? parsed.needs_human_review : true;\n\n  if (!cleaned_transcript) {\n    throw new Error('Cleaned transcript is empty');\n  }\n} catch (e) {\n  cleaned_transcript = original_transcript;\n  cleanup_notes = 'Failed to parse AI output. Preserved original transcript.';\n  needs_human_review = true;\n  parse_error = e.message;\n}\n\nreturn {\n  json: {\n    cleaned_transcript,\n    cleanup_notes,\n    needs_human_review,\n    _cleanup_parse_error: parse_error\n  }\n};"
+      },
+      "id": "a5e982c7-e314-41d3-a3d8-e1c9bbf62e3d",
+      "name": "Parse Cleanup Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"REPLACE_WITH_MODEL\",\n  \"temperature\": 0.1,\n  \"messages\": [\n    {\n      \"role\": \"system\",\n      \"content\": \"[[PASTE_EXTRACTION_SYSTEM_PROMPT_HERE]]\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"[[PASTE_EXTRACTION_USER_PROMPT_TEMPLATE_HERE]]\"\n    }\n  ]\n}"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "LLM API Key (Header Auth)"
+        }
+      },
+      "id": "e674b998-dce2-4752-bfcb-96d552c5c994",
+      "name": "AI: Extract Action Stack",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [
+        1320,
+        140
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const item = $input.item.json;\nconst cleaned_transcript = $('Parse Cleanup Output').first().json.cleaned_transcript || '';\n\nlet summary = 'Could not structure this note automatically. Please review manually.';\nlet action_items = [];\nlet ideas = [];\nlet reminders = [];\nlet follow_up_draft = '';\nlet open_questions = [];\nlet needs_human_review = true;\nlet review_reason = 'AI extraction failed or returned invalid JSON.';\nlet parse_error = '';\n\ntry {\n  if (!item || item.error || !item.choices || !item.choices[0] || !item.choices[0].message || !item.choices[0].message.content) {\n    throw new Error('Invalid or empty LLM response');\n  }\n\n  let content = item.choices[0].message.content;\n\n  if (content.includes('```json')) {\n    content = content.split('```json')[1].split('```')[0].trim();\n  } else if (content.includes('```')) {\n    content = content.split('```')[1].split('```')[0].trim();\n  } else {\n    content = content.trim();\n  }\n\n  const parsed = JSON.parse(content);\n\n  summary = typeof parsed.summary === 'string' ? parsed.summary.trim() : '';\n  action_items = Array.isArray(parsed.action_items) ? parsed.action_items.map(i => String(i).trim()) : [];\n  ideas = Array.isArray(parsed.ideas) ? parsed.ideas.map(i => String(i).trim()) : [];\n  reminders = Array.isArray(parsed.reminders) ? parsed.reminders.map(i => String(i).trim()) : [];\n  follow_up_draft = typeof parsed.follow_up_draft === 'string' ? parsed.follow_up_draft.trim() : '';\n  open_questions = Array.isArray(parsed.open_questions) ? parsed.open_questions.map(i => String(i).trim()) : [];\n  needs_human_review = typeof parsed.needs_human_review === 'boolean' ? parsed.needs_human_review : true;\n  review_reason = typeof parsed.review_reason === 'string' ? parsed.review_reason.trim() : '';\n\n  if (!summary) {\n    summary = 'No summary provided.';\n  }\n\n  parse_error = '';\n} catch (e) {\n  parse_error = e.message;\n}\n\nreturn {\n  json: {\n    cleaned_transcript,\n    summary,\n    action_items,\n    ideas,\n    reminders,\n    follow_up_draft,\n    open_questions,\n    needs_human_review,\n    review_reason,\n    _extraction_parse_error: parse_error\n  }\n};"
+      },
+      "id": "1db2a3e7-3f9b-4cd3-8ab3-ee97bbf62e74",
+      "name": "Parse Action Stack",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const extracted = $input.item.json;\nconst rawTranscript = ($('Normalize Input').first().json.transcript_text || '').toLowerCase();\nconst cleanedTranscript = (extracted.cleaned_transcript || '').toLowerCase();\n\nlet needsReview = Boolean(extracted.needs_human_review);\nlet reasons = [];\n\nif (extracted.needs_human_review && extracted.review_reason) {\n  reasons.push(extracted.review_reason);\n}\n\nconst financialKeywords = ['invoice', 'payment', 'refund', 'budget', 'pricing', 'quote', 'cost', 'amount'];\nconst legalKeywords = ['contract', 'agreement', 'terms', 'legal', 'lawyer', 'clause', 'nda', 'liability'];\nconst externalKeywords = ['email them', 'reply to', 'follow up with', 'send this', 'message them', 'tell them', 'share this'];\nconst timeKeywords = ['deadline', 'tomorrow', 'friday', 'next week', 'deliver by', 'promise', 'commit', 'confirm'];\nconst ambiguityKeywords = ['maybe', 'probably', 'i think', 'not sure', 'need to confirm', 'might be', 'possibly'];\n\nconst checkKeywords = (keywords) => {\n  for (const kw of keywords) {\n    if (rawTranscript.includes(kw) || cleanedTranscript.includes(kw)) {\n      return true;\n    }\n  }\n  return false;\n};\n\nconst finHit = checkKeywords(financialKeywords);\nif (finHit) {\n  needsReview = true;\n  reasons.push('Financial terms detected');\n}\n\nconst legHit = checkKeywords(legalKeywords);\nif (legHit) {\n  needsReview = true;\n  reasons.push('Legal terms detected');\n}\n\nconst extHit = checkKeywords(externalKeywords);\nif (extHit) {\n  needsReview = true;\n  reasons.push('External communication intent detected');\n}\n\nconst timeHit = checkKeywords(timeKeywords);\nif (timeHit) {\n  needsReview = true;\n  reasons.push('Uncertain time/commitment reference detected');\n}\n\nconst ambHit = checkKeywords(ambiguityKeywords);\nif (ambHit) {\n  needsReview = true;\n  reasons.push('Ambiguous markers detected');\n}\n\nif ((extracted.follow_up_draft || '').trim().length > 0) {\n  needsReview = true;\n  reasons.push('External follow-up draft generated');\n}\n\nif (Array.isArray(extracted.open_questions) && extracted.open_questions.length > 0) {\n  needsReview = true;\n  reasons.push('Open questions remain unresolved');\n}\n\nconst cleanupNode = $('Parse Cleanup Output').first().json;\nconst cleanupParseFailed = cleanupNode && cleanupNode._cleanup_parse_error;\nconst extractionParseFailed = extracted && extracted._extraction_parse_error;\n\nif (cleanupParseFailed) {\n  needsReview = true;\n  reasons.push('Cleanup parse error');\n}\n\nif (extractionParseFailed) {\n  needsReview = true;\n  reasons.push('Extraction parse error');\n}\n\n// Treat cleanup review as a signal: only escalate if paired with other indicators\nconst hasOtherSignals = finHit || legHit || extHit || timeHit || ambHit || \n  (extracted.follow_up_draft || '').trim().length > 0 || \n  (Array.isArray(extracted.open_questions) && extracted.open_questions.length > 0) || \n  cleanupParseFailed || extractionParseFailed;\n\nif (cleanupNode && cleanupNode.needs_human_review && hasOtherSignals) {\n  needsReview = true;\n  reasons.push('Cleanup step indicated potential issues');\n}\n\nlet finalReason = '';\nif (needsReview) {\n  const uniqueReasons = [...new Set(reasons)].slice(0, 3);\n  finalReason = uniqueReasons.join('; ');\n  if (!finalReason) {\n    finalReason = 'Manual review requested.';\n  }\n} else {\n  finalReason = 'Low-risk internal note';\n}\n\nreturn {\n  json: {\n    ...extracted,\n    needs_human_review: needsReview,\n    review_reason: finalReason\n  }\n};"
+      },
+      "id": "e674b998-fdfc-4cb3-8bb3-ee97bbf62e75",
+      "name": "Human Review Override",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1760,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const item = $input.item.json;\nreturn {\n  json: {\n    cleaned_transcript: \"\",\n    summary: \"Input validation failed. Please provide a longer transcript.\",\n    action_items: [],\n    ideas: [],\n    reminders: [],\n    follow_up_draft: \"\",\n    open_questions: [],\n    needs_human_review: true,\n    review_reason: item.validationError || \"Transcript missing or too short.\"\n  }\n};"
+      },
+      "id": "8bb3e674-fdfc-4cb3-a5e9-ee97bbf62e78",
+      "name": "Format Invalid Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const item = $input.item.json;\nreturn {\n  json: {\n    cleaned_transcript: item.cleaned_transcript || '',\n    summary: item.summary || '',\n    action_items: Array.isArray(item.action_items) ? item.action_items : [],\n    ideas: Array.isArray(item.ideas) ? item.ideas : [],\n    reminders: Array.isArray(item.reminders) ? item.reminders : [],\n    follow_up_draft: item.follow_up_draft || '',\n    open_questions: Array.isArray(item.open_questions) ? item.open_questions : [],\n    needs_human_review: typeof item.needs_human_review === 'boolean' ? item.needs_human_review : true,\n    review_reason: item.review_reason || ''\n  }\n};"
+      },
+      "id": "31b2a2e7-cf6d-4bb3-8bb3-ee97bbf62e76",
+      "name": "Final Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1980,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "d132a2c7-ef6d-4bb3-8cb3-ee97bbf62e77",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        2200,
+        240
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Normalize Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Input": {
+      "main": [
+        [
+          {
+            "node": "Validate Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Input": {
+      "main": [
+        [
+          {
+            "node": "If Valid",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Valid": {
+      "main": [
+        [
+          {
+            "node": "AI: Cleanup Transcript",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Format Invalid Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI: Cleanup Transcript": {
+      "main": [
+        [
+          {
+            "node": "Parse Cleanup Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Cleanup Output": {
+      "main": [
+        [
+          {
+            "node": "AI: Extract Action Stack",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI: Extract Action Stack": {
+      "main": [
+        [
+          {
+            "node": "Parse Action Stack",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Action Stack": {
+      "main": [
+        [
+          {
+            "node": "Human Review Override",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Human Review Override": {
+      "main": [
+        [
+          {
+            "node": "Final Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Invalid Input": {
+      "main": [
+        [
+          {
+            "node": "Final Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Final Response": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "c88f286b-fb2d-45db-992d-94c0b4317f22",
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "id": "voice-note-action-stack",
+  "tags": []
+}
